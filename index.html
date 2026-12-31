@@ -918,8 +918,9 @@
               pts.push([p.lat, p.lon]);
               const icon = L.divIcon({
                 className: '',
-                html: `<div style="display:inline-flex;align-items:center;gap:4px;padding:4px 9px;border-radius:999px;background:#fff;border:2px solid #2563eb;color:#0f172a;font-weight:800;font-size:12px;box-shadow:0 3px 10px rgba(0,0,0,0.28);white-space:nowrap;"><span style="width:18px;height:18px;border-radius:999px;background:#2563eb;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:11px;">${i + 1}</span>${esc(p.name.slice(0, 11))}</div>`,
-                iconAnchor: [24, 16]
+                html: `<div style="width:max-content;transform:translate(-50%,-115%);display:inline-flex;align-items:center;gap:4px;padding:4px 9px;border-radius:999px;background:#fff;border:2px solid #2563eb;color:#0f172a;font-weight:800;font-size:12px;box-shadow:0 3px 10px rgba(0,0,0,0.28);white-space:nowrap;"><span style="width:18px;height:18px;border-radius:999px;background:#2563eb;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:11px;">${i + 1}</span>${esc(p.name.slice(0, 12))}</div>`,
+                iconSize: [0, 0],
+                iconAnchor: [0, 0]
               });
               const m = L.marker([p.lat, p.lon], { icon }).addTo(this.leafletSearchGroup);
               m.on('click', () => onSelect(p));
@@ -978,8 +979,9 @@
             L.marker([dest.lat, dest.lon], {
               icon: L.divIcon({
                 className: '',
-                html: `<div style="padding:5px 11px;border-radius:999px;background:#dc2626;color:#fff;font-weight:900;font-size:13px;border:2.5px solid #fff;box-shadow:0 4px 12px rgba(0,0,0,0.35);white-space:nowrap;">도착 · ${esc(dest.name.slice(0, 12))}</div>`,
-                iconAnchor: [45, 30]
+                html: `<div style="width:max-content;transform:translate(-50%,-125%);padding:5px 12px;border-radius:999px;background:#dc2626;color:#fff;font-weight:900;font-size:13px;border:2.5px solid #fff;box-shadow:0 4px 12px rgba(0,0,0,0.38);white-space:nowrap;">도착 · ${esc(dest.name.slice(0, 12))}</div>`,
+                iconSize: [0, 0],
+                iconAnchor: [0, 0]
               })
             }).addTo(this.leafletRouteGroup);
             if (nextTurn && nextTurn.action !== 'arrive') {
@@ -1254,7 +1256,7 @@
                   if (tags.opening_hours === '24/7') badges.push('24시간');
                   pushUnique({ name, address: addr, phone: '', lat: eLat, lon: eLon, distM, badges });
                 } else if (tags.railway === 'station' && rawName) {
-                  pushUnique({ name: rawName, address: addr, phone: '', lat: eLat, lon: eLon, distM, badges: ['지하철역 화장실'] });
+                  pushUnique({ name: formatStationName(rawName), address: addr, phone: '', lat: eLat, lon: eLon, distM, badges: ['지하철역 화장실'] });
                 } else if ((tags.amenity === 'community_centre' || tags.amenity === 'townhall' || tags.amenity === 'library') && rawName) {
                   if (!isExcludedOffice(rawName)) {
                     pushUnique({ name: rawName, address: addr, phone: '', lat: eLat, lon: eLon, distM, badges: ['공공기관 화장실 (평일 ~18시)'] });
@@ -1293,10 +1295,18 @@
           items.forEach(p => {
             if (badge.includes('은행') && isExcludedBank(p.name)) return;
             if (badge.includes('공공기관') && isExcludedOffice(p.name)) return;
-            pushUnique({ ...p, badges: [badge] });
+            const fixedName = badge.includes('지하철') ? formatStationName(p.name) : p.name;
+            pushUnique({ ...p, name: fixedName, badges: [badge] });
           });
         });
         return results.sort((a, b) => a.distM - b.distM).slice(0, 8);
+      }
+
+      function formatStationName(raw) {
+        const s = (raw || '').trim();
+        if (!s) return '';
+        if (/역(\s|$|\(|\d|·)/.test(s) || s.includes('출구') || s.includes('정류장')) return s;
+        return `${s}역`;
       }
 
       async function overpassCategorySearch(osmFilter, radius = 1500) {
@@ -1314,9 +1324,11 @@
             const list = [];
             (json.elements || []).forEach(el => {
               const tags = el.tags || {};
-              const name = tags['name:ko'] || tags.name;
+              const rawName = tags['name:ko'] || tags.name;
               const eLat = el.lat ?? el.center?.lat, eLon = el.lon ?? el.center?.lon;
-              if (!name || eLat == null || eLon == null || seen.has(name)) return;
+              if (!rawName || eLat == null || eLon == null) return;
+              const name = (tags.railway === 'station' || tags.railway === 'subway_entrance') ? formatStationName(rawName) : rawName;
+              if (seen.has(name)) return;
               seen.add(name);
               const distM = Math.round(haversineMeters(lat, lon, eLat, eLon));
               const addr = [tags['addr:district'], tags['addr:street'], tags['addr:housenumber']].filter(Boolean).join(' ')
@@ -1363,28 +1375,31 @@
         if (catKey === 'restroom') return findNearbyRestrooms();
         const cat = CATEGORIES[catKey];
         if (!cat) return [];
+        const normalize = (arr) => catKey === 'subway'
+          ? arr.map(p => ({ ...p, name: formatStationName(p.name) }))
+          : arr;
 
         // 1) Kakao Places API (when KakaoMap domain is registered & active)
         if (state.mapEngine === 'kakao' && MapCtrl.kakaoPlaces) {
           const list = cat.kakaoCode
             ? await kakaoCategorySearch(cat.kakaoCode, 2500)
             : await kakaoKeywordSearch(cat.keyword, 2500);
-          if (list && list.length > 0) return list.slice(0, 8);
+          if (list && list.length > 0) return normalize(list.slice(0, 8));
         }
 
         // 2) Overpass API (real nearby OSM POIs within 1.5km -> 2.5km)
         if (cat.osmQuery) {
           let list = await overpassCategorySearch(cat.osmQuery, 1500);
           if (list.length === 0) list = await overpassCategorySearch(cat.osmQuery, 2500);
-          if (list.length > 0) return list.slice(0, 8);
+          if (list.length > 0) return normalize(list.slice(0, 8));
         }
 
         // 3) Strictly bounded local Nominatim search (never 11km away!)
         const local = await boundedLocalNominatim(cat.keyword, 0.028);
-        if (local.length > 0) return local.slice(0, 7);
+        if (local.length > 0) return normalize(local.slice(0, 7));
 
         // Expand slightly to 4km only if neighborhood is sparse
-        return (await boundedLocalNominatim(cat.keyword, 0.045)).slice(0, 6);
+        return normalize((await boundedLocalNominatim(cat.keyword, 0.045)).slice(0, 6));
       }
 
       // =========================================================================
