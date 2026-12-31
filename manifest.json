@@ -1,0 +1,18 @@
+{
+  "name": "큰길안내 — 어르신 쉬운 길찾기",
+  "short_name": "큰길안내",
+  "description": "실시간 GPS, 카카오맵 스카이뷰·일반지도, 큰 글씨, 한국어 음성 안내를 제공하는 어르신 맞춤 네비게이션",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#1d4ed8",
+  "lang": "ko",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
