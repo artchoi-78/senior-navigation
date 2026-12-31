@@ -246,7 +246,7 @@
           <span id="gps-pill-text" class="text-slate-800 font-bold t-xs truncate">현재 GPS 위치 찾는 중...</span>
         </button>
 
-        <span id="map-engine-pill" class="hidden px-2.5 py-1 rounded-full bg-slate-900/80 text-white text-[11px] font-bold shrink-0"></span>
+        <button id="map-engine-pill" type="button" class="hidden tap-btn px-2.5 py-1 rounded-full bg-amber-600 text-white text-[11px] font-extrabold shrink-0 map-shadow">백업지도 · 설정안내</button>
       </div>
 
       <!-- Floating Voice Caption Strip (shown while speaking) -->
@@ -489,12 +489,12 @@
 
       const CATEGORIES = {
         restroom:  { label: '가까운 공공화장실', kakaoCode: null, keyword: '공중화장실', osmQuery: '["amenity"="toilets"]' },
-        hospital:  { label: '가까운 병원',       kakaoCode: 'HP8', keyword: '병원',       osmQuery: '["amenity"~"hospital|clinic"]' },
+        hospital:  { label: '가까운 병원',       kakaoCode: 'HP8', keyword: '병원',       osmQuery: '["amenity"~"hospital|clinic|doctors"]' },
         pharmacy:  { label: '가까운 약국',       kakaoCode: 'PM9', keyword: '약국',       osmQuery: '["amenity"="pharmacy"]' },
         subway:    { label: '가까운 지하철역',   kakaoCode: 'SW8', keyword: '지하철역',   osmQuery: '["railway"~"station|subway_entrance"]' },
         bus:       { label: '가까운 버스정류장', kakaoCode: null,  keyword: '버스정류장', osmQuery: '["highway"="bus_stop"]' },
         community: { label: '가까운 주민센터',   kakaoCode: 'PO3', keyword: '주민센터',   osmQuery: '["amenity"~"community_centre|townhall"]' },
-        market:    { label: '가까운 시장·마트',  kakaoCode: 'MT1', keyword: '시장 마트',  osmQuery: '["shop"~"supermarket|convenience"]' },
+        market:    { label: '가까운 시장·마트',  kakaoCode: 'MT1', keyword: '마트',       osmQuery: '["shop"~"supermarket|convenience|mall|department_store"]' },
         bank:      { label: '가까운 은행',       kakaoCode: 'BK9', keyword: '은행',       osmQuery: '["amenity"="bank"]' },
         park:      { label: '가까운 공원·쉼터',  kakaoCode: null,  keyword: '공원',       osmQuery: '["leisure"="park"]' }
       };
@@ -782,7 +782,7 @@
           document.getElementById('map-canvas-kakao').classList.add('hidden');
           document.getElementById('map-canvas-leaflet').classList.remove('hidden');
           const pill = document.getElementById('map-engine-pill');
-          pill.textContent = '백업지도';
+          pill.textContent = '백업지도 · 카카오설정';
           pill.classList.remove('hidden');
 
           this.leafletMap = L.map('map-canvas-leaflet', { zoomControl: false, attributionControl: true, preferCanvas: true })
@@ -1167,9 +1167,78 @@
         const merged = [...toilets, ...facilities.slice(0, Math.max(3, 6 - toilets.length))];
         if (merged.length > 0) return merged.slice(0, 7);
 
-        // Final Nominatim fallback
-        const nom = await searchPlaces('화장실');
-        return nom.filter(p => !isClosed(p.name)).map(p => ({ ...p, badges: ['공중화장실'] })).slice(0, 6);
+        // Final strictly-bounded Nominatim fallback (restroom + nearby community center/subway)
+        const [nomT, nomC, nomS] = await Promise.all([
+          boundedLocalNominatim('화장실', 0.03),
+          boundedLocalNominatim('주민센터', 0.03),
+          boundedLocalNominatim('지하철역', 0.03)
+        ]);
+        const fb = [
+          ...nomT.filter(p => !isClosed(p.name)).map(p => ({ ...p, badges: ['공중화장실'] })),
+          ...nomC.map(p => ({ ...p, badges: ['화장실 이용 가능 공공시설'] })),
+          ...nomS.map(p => ({ ...p, badges: ['화장실 이용 가능 공공시설'] }))
+        ];
+        return fb.sort((a, b) => a.distM - b.distM).slice(0, 6);
+      }
+
+      async function overpassCategorySearch(osmFilter, radius = 1500) {
+        const { lat, lon } = state.gpsPos;
+        const q = `[out:json][timeout:7];(node${osmFilter}(around:${radius},${lat},${lon});way${osmFilter}(around:${radius},${lat},${lon}););out center 25;`;
+        for (const url of ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter']) {
+          try {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), 6500);
+            const res = await fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(q), signal: ctrl.signal });
+            clearTimeout(t);
+            if (!res.ok) continue;
+            const json = await res.json();
+            const seen = new Set();
+            const list = [];
+            (json.elements || []).forEach(el => {
+              const tags = el.tags || {};
+              const name = tags['name:ko'] || tags.name;
+              const eLat = el.lat ?? el.center?.lat, eLon = el.lon ?? el.center?.lon;
+              if (!name || eLat == null || eLon == null || seen.has(name)) return;
+              seen.add(name);
+              const distM = Math.round(haversineMeters(lat, lon, eLat, eLon));
+              const addr = [tags['addr:district'], tags['addr:street'], tags['addr:housenumber']].filter(Boolean).join(' ')
+                || `현재 위치에서 약 ${formatDist(distM)}`;
+              list.push({ name, address: addr, phone: tags.phone || tags['contact:phone'] || '', lat: eLat, lon: eLon, distM, badges: [] });
+            });
+            list.sort((a, b) => a.distM - b.distM);
+            if (list.length > 0) return list;
+          } catch {}
+        }
+        return [];
+      }
+
+      async function boundedLocalNominatim(keyword, delta = 0.025) {
+        const { lat, lon } = state.gpsPos;
+        const viewbox = `${(lon - delta).toFixed(4)},${(lat + delta).toFixed(4)},${(lon + delta).toFixed(4)},${(lat - delta).toFixed(4)}`;
+        const queries = [keyword];
+        if (state.shortAddr && !state.shortAddr.includes('현재 위치')) {
+          queries.unshift(`${state.shortAddr} ${keyword}`);
+        }
+        const results = [];
+        for (const q of queries) {
+          try {
+            const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(q)}&countrycodes=kr&accept-language=ko&addressdetails=1&bounded=1&viewbox=${viewbox}&limit=8`;
+            const res = await fetch(url, { headers: { 'Accept-Language': 'ko' } });
+            if (!res.ok) continue;
+            const items = await res.json();
+            items.forEach(it => {
+              const iLat = parseFloat(it.lat), iLon = parseFloat(it.lon);
+              const distM = Math.round(haversineMeters(lat, lon, iLat, iLon));
+              if (distM > 4000) return;
+              const name = it.name || (it.display_name || '').split(',')[0].trim() || keyword;
+              if (results.some(r => r.name === name)) return;
+              const addr = (it.display_name || '').split(',').map(s => s.trim()).filter(s => s !== '대한민국' && !/^\d{5}$/.test(s)).reverse().join(' ');
+              results.push({ name, address: addr, phone: '', lat: iLat, lon: iLon, distM, badges: [] });
+            });
+            if (results.length >= 4) break;
+          } catch {}
+        }
+        return results.sort((a, b) => a.distM - b.distM);
       }
 
       async function findNearby(catKey) {
@@ -1177,13 +1246,27 @@
         const cat = CATEGORIES[catKey];
         if (!cat) return [];
 
+        // 1) Kakao Places API (when KakaoMap domain is registered & active)
         if (state.mapEngine === 'kakao' && MapCtrl.kakaoPlaces) {
           const list = cat.kakaoCode
             ? await kakaoCategorySearch(cat.kakaoCode, 2500)
             : await kakaoKeywordSearch(cat.keyword, 2500);
           if (list && list.length > 0) return list.slice(0, 8);
         }
-        return (await searchPlaces(cat.keyword)).slice(0, 7);
+
+        // 2) Overpass API (real nearby OSM POIs within 1.5km -> 2.5km)
+        if (cat.osmQuery) {
+          let list = await overpassCategorySearch(cat.osmQuery, 1500);
+          if (list.length === 0) list = await overpassCategorySearch(cat.osmQuery, 2500);
+          if (list.length > 0) return list.slice(0, 8);
+        }
+
+        // 3) Strictly bounded local Nominatim search (never 11km away!)
+        const local = await boundedLocalNominatim(cat.keyword, 0.028);
+        if (local.length > 0) return local.slice(0, 7);
+
+        // Expand slightly to 4km only if neighborhood is sparse
+        return (await boundedLocalNominatim(cat.keyword, 0.045)).slice(0, 6);
       }
 
       // =========================================================================
@@ -2050,6 +2133,28 @@
       document.getElementById('btn-current-loc-pill').addEventListener('click', () => {
         MapCtrl.setCenter(state.gpsPos.lat, state.gpsPos.lon, 3);
         speak(`지금 계신 곳은 ${state.fullAddr} 입니다.`, true, 'tap');
+      });
+      document.getElementById('map-engine-pill').addEventListener('click', () => {
+        openSheet('카카오맵 전환 설정 안내', (body) => {
+          body.innerHTML = `
+            <div class="space-y-3">
+              <p class="m-0 font-bold text-slate-700 t-sm leading-relaxed">현재 카카오 개발자 콘솔에 웹 도메인이 아직 등록되지 않아 <b>백업지도</b>로 표시되고 있습니다. 아래 2가지만 설정하시면 실제 카카오맵 스카이뷰와 정확한 한국 주변 검색이 바로 켜집니다.</p>
+              <div class="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 space-y-2">
+                <p class="m-0 font-extrabold text-slate-900 t-sm">1. 앱 설정 → 플랫폼 → Web → 사이트 도메인 추가</p>
+                <div class="flex items-center gap-2">
+                  <code class="flex-1 px-3 py-2 rounded-xl bg-white border border-slate-300 font-mono text-xs font-bold text-[#2563eb] truncate">https://artchoi-78.github.io</code>
+                  <button id="btn-copy-domain" type="button" class="tap-btn px-3 h-10 rounded-xl bg-[#2563eb] text-white font-extrabold text-xs shrink-0">복사</button>
+                </div>
+                <p class="m-0 font-extrabold text-slate-900 t-sm pt-1">2. 제품 설정 → 카카오맵 → 활성화 설정 ON</p>
+              </div>
+              <button id="btn-reload-kakao" type="button" class="tap-btn w-full h-12 rounded-2xl bg-[#2563eb] text-white font-black t-sm">설정 완료 후 새로고침</button>
+            </div>
+          `;
+          body.querySelector('#btn-copy-domain').addEventListener('click', async () => {
+            try { await navigator.clipboard.writeText('https://artchoi-78.github.io'); showToast('도메인 주소를 복사했어요!'); } catch { showToast('https://artchoi-78.github.io 를 입력해 주세요'); }
+          });
+          body.querySelector('#btn-reload-kakao').addEventListener('click', () => location.reload());
+        });
       });
       document.getElementById('btn-caption-close').addEventListener('click', () => captionBar.classList.add('hidden'));
 
