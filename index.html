@@ -1034,7 +1034,7 @@
             address: item.road_address_name || item.address_name || '',
             phone: item.phone || '',
             lat, lon, distM,
-            category: item.category_group_name || '',
+            category: item.category_name || item.category_group_name || '',
             badges: [...extraBadges]
           };
         }).sort((a, b) => a.distM - b.distM);
@@ -1103,82 +1103,200 @@
         }).sort((a, b) => a.distM - b.distM);
       }
 
-      async function findNearbyRestrooms() {
-        const isClosed = s => /철거|폐쇄|공사중|사용불가/.test(s || '');
-        const toilets = [];
-        const facilities = [];
+      function getKstRestroomRules() {
+        let dayIdx = new Date().getDay();
+        let hour = new Date().getHours();
+        let minute = new Date().getMinutes();
+        try {
+          const parts = new Intl.DateTimeFormat('en-US', {
+            timeZone: 'Asia/Seoul',
+            weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false
+          }).formatToParts(new Date());
+          const wk = parts.find(p => p.type === 'weekday')?.value;
+          const mapDay = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+          if (wk && mapDay[wk] !== undefined) dayIdx = mapDay[wk];
+          const h = parseInt(parts.find(p => p.type === 'hour')?.value || '', 10);
+          const m = parseInt(parts.find(p => p.type === 'minute')?.value || '', 10);
+          if (!Number.isNaN(h)) hour = h % 24;
+          if (!Number.isNaN(m)) minute = m;
+        } catch {}
 
-        // 1) Kakao Places Korean Public Restroom Search (very accurate in Korea!)
+        const mins = hour * 60 + minute;
+        const isWeekday = dayIdx >= 1 && dayIdx <= 5;
+        const isSat = dayIdx === 6;
+        const dayNames = ['일', '월', '화', '수', '목', '금', '토'];
+        const timeStr = `${dayNames[dayIdx]}요일 ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+
+        const subwayOpen = mins >= 330 && mins <= 1430;                       // 매일 05:30 ~ 23:50
+        const officeOpen = isWeekday && mins >= 540 && mins < 1080;           // 평일 09:00 ~ 18:00
+        const bankOpen   = isWeekday && mins >= 540 && mins < 960;            // 평일 09:00 ~ 16:00
+        const midHospOpen = (isWeekday && mins >= 540 && mins < 1080) || (isSat && mins >= 540 && mins < 780); // 평일 09~18, 토 09~13
+
+        const included = ['공중화장실'];
+        const excluded = [];
+        if (subwayOpen) included.push('지하철역'); else excluded.push('지하철(운행종료)');
+        if (officeOpen) included.push('주민센터·공공기관'); else excluded.push('공공기관(평일 ~18시)');
+        if (bankOpen) included.push('은행(~16시)'); else excluded.push('은행(평일 09~16시)');
+        included.push(midHospOpen ? '큰 병원·종합병원' : '종합병원(응급·로비)');
+
+        const summary = `현재 ${timeStr} 기준 · ${included.join(' · ')} 포함` +
+          (excluded.length ? ` (${excluded.join(', ')} 자동 제외)` : '');
+
+        return { subwayOpen, officeOpen, bankOpen, midHospOpen, timeStr, summary };
+      }
+
+      async function findNearbyRestrooms() {
+        const rules = getKstRestroomRules();
+        state.lastRestroomRuleText = rules.summary;
+
+        const isClosed = s => /철거|폐쇄|공사중|사용불가/.test(s || '');
+        const isExcludedOffice = s => /파출소|지구대|경찰|소방|119|군부대|교도소|구치소|세무서|출입국|우체통|무인민원/.test(s || '');
+        const isExcludedBank = s => /365|ATM|CD기|무인|코너|자동화|출장소/i.test(s || '');
+
+        function classifyHospital(name, catName = '', osmAmenity = '') {
+          const n = name || '';
+          const c = catName || '';
+          if (/동물|수의|치과|한의원|피부|성형|안과|클리닉|의원/.test(n) && !/대학병원|종합병원|의료원/.test(n)) {
+            return null;
+          }
+          if (/대학병원|종합병원|의료원|성모병원|백병원|세브란스|아산병원|삼성서울병원|보라매병원|적십자병원/.test(n) || /종합병원|대학병원/.test(c)) {
+            return 'major';
+          }
+          if ((/병원$|보건소|요양병원|재활병원|한방병원/.test(n) || osmAmenity === 'hospital') && !/동물|치과/.test(n)) {
+            return 'medium';
+          }
+          return null;
+        }
+
+        const results = [];
+        function pushUnique(item) {
+          if (!item || !item.name || isClosed(item.name)) return;
+          const dup = results.find(r =>
+            r.name === item.name ||
+            (haversineMeters(r.lat, r.lon, item.lat, item.lon) < 25 && r.badges?.[0] === item.badges?.[0])
+          );
+          if (!dup) results.push(item);
+        }
+
+        // 1) Kakao Places API (when KakaoMap is active)
         if (state.mapEngine === 'kakao' && MapCtrl.kakaoPlaces) {
-          const [r1, r2, sw, po] = await Promise.all([
+          const tasks = [
             kakaoKeywordSearch('공중화장실', 2000),
             kakaoKeywordSearch('개방화장실', 2000),
-            kakaoCategorySearch('SW8', 1500),
-            kakaoCategorySearch('PO3', 1500)
-          ]);
-          [...(r1 || []), ...(r2 || [])].forEach(p => {
-            if (isClosed(p.name)) return;
-            if (toilets.some(t => haversineMeters(t.lat, t.lon, p.lat, p.lon) < 25)) return;
-            toilets.push({ ...p, badges: ['공중·개방화장실'] });
+            rules.subwayOpen ? kakaoCategorySearch('SW8', 1500) : Promise.resolve([]),
+            rules.officeOpen ? kakaoCategorySearch('PO3', 1500) : Promise.resolve([]),
+            rules.bankOpen   ? kakaoCategorySearch('BK9', 1200) : Promise.resolve([]),
+            kakaoCategorySearch('HP8', 1800)
+          ];
+          const [r1, r2, sw, po, bk, hp] = await Promise.all(tasks);
+
+          [...(r1 || []), ...(r2 || [])].forEach(p => pushUnique({ ...p, badges: ['공중·개방화장실'] }));
+          (sw || []).forEach(p => pushUnique({ ...p, badges: ['지하철역 화장실'] }));
+          (po || []).forEach(p => {
+            if (!isExcludedOffice(p.name)) pushUnique({ ...p, badges: ['공공기관 화장실 (평일 ~18시)'] });
           });
-          [...(sw || []), ...(po || [])].forEach(p => {
-            if (facilities.some(f => f.name === p.name)) return;
-            facilities.push({ ...p, badges: ['화장실 이용 가능 공공시설'] });
+          (bk || []).forEach(p => {
+            if (!isExcludedBank(p.name)) pushUnique({ ...p, badges: ['은행 화장실 (평일 ~16시)'] });
+          });
+          (hp || []).forEach(p => {
+            const kind = classifyHospital(p.name, p.category, '');
+            if (kind === 'major') pushUnique({ ...p, badges: ['종합병원 화장실 (로비·응급실)'] });
+            else if (kind === 'medium' && rules.midHospOpen) pushUnique({ ...p, badges: ['큰 병원 화장실 (진료시간)'] });
           });
         }
 
-        // 2) Enrich / Backup with Overpass OSM amenity=toilets (adds wheelchair & free tags!)
-        if (toilets.length < 4) {
+        // 2) Overpass OSM query (adds wheelchair/free tags AND works in backup map mode!)
+        if (state.mapEngine !== 'kakao' || results.length < 5) {
           const { lat, lon } = state.gpsPos;
-          const q = `[out:json][timeout:6];(node["amenity"="toilets"](around:1500,${lat},${lon});way["amenity"="toilets"](around:1500,${lat},${lon}););out center 25;`;
+          const clauses = [
+            `node["amenity"="toilets"](around:1500,${lat},${lon});`,
+            `way["amenity"="toilets"](around:1500,${lat},${lon});`,
+            `node["amenity"="hospital"](around:1800,${lat},${lon});`,
+            `way["amenity"="hospital"](around:1800,${lat},${lon});`
+          ];
+          if (rules.subwayOpen) {
+            clauses.push(`node["railway"="station"](around:1500,${lat},${lon});`);
+          }
+          if (rules.officeOpen) {
+            clauses.push(`node["amenity"~"community_centre|townhall|library"](around:1500,${lat},${lon});`);
+            clauses.push(`way["amenity"~"community_centre|townhall|library"](around:1500,${lat},${lon});`);
+          }
+          if (rules.bankOpen) {
+            clauses.push(`node["amenity"="bank"](around:1200,${lat},${lon});`);
+            clauses.push(`way["amenity"="bank"](around:1200,${lat},${lon});`);
+          }
+
+          const q = `[out:json][timeout:7];(${clauses.join('')});out center 50;`;
           for (const url of ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter']) {
             try {
               const ctrl = new AbortController();
-              const t = setTimeout(() => ctrl.abort(), 5500);
+              const t = setTimeout(() => ctrl.abort(), 6500);
               const res = await fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(q), signal: ctrl.signal });
               clearTimeout(t);
-              if (res.ok) {
-                const json = await res.json();
-                (json.elements || []).forEach(el => {
-                  const tags = el.tags || {};
-                  const eLat = el.lat ?? el.center?.lat, eLon = el.lon ?? el.center?.lon;
-                  if (eLat == null || eLon == null || tags.access === 'private' || tags.disused === 'yes') return;
-                  if (toilets.some(x => haversineMeters(x.lat, x.lon, eLat, eLon) < 25)) return;
-                  const rawName = tags['name:ko'] || tags.name || tags.description || (tags.operator ? `${tags.operator} 화장실` : '');
-                  if (isClosed(rawName)) return;
-                  const name = rawName ? (rawName.includes('화장실') ? rawName : `${rawName} 화장실`) : '공중화장실';
+              if (!res.ok) continue;
+              const json = await res.json();
+              (json.elements || []).forEach(el => {
+                const tags = el.tags || {};
+                const eLat = el.lat ?? el.center?.lat, eLon = el.lon ?? el.center?.lon;
+                if (eLat == null || eLon == null) return;
+                const distM = Math.round(haversineMeters(lat, lon, eLat, eLon));
+                const rawName = tags['name:ko'] || tags.name || '';
+                const addr = [tags['addr:district'], tags['addr:street'], tags['addr:housenumber']].filter(Boolean).join(' ')
+                  || `현재 위치에서 약 ${formatDist(distM)}`;
+
+                if (tags.amenity === 'toilets') {
+                  if (tags.access === 'private' || tags.disused === 'yes') return;
+                  const lbl = rawName || tags.description || (tags.operator ? `${tags.operator} 화장실` : '');
+                  const name = lbl ? (lbl.includes('화장실') ? lbl : `${lbl} 화장실`) : '공중화장실';
                   const badges = ['공중화장실'];
                   if (tags.wheelchair === 'yes' || tags.wheelchair === 'designated') badges.push('장애인·휠체어');
                   if (tags.fee === 'no') badges.push('무료');
                   if (tags.opening_hours === '24/7') badges.push('24시간');
-                  const distM = Math.round(haversineMeters(lat, lon, eLat, eLon));
-                  toilets.push({ name, address: `현재 위치에서 약 ${formatDist(distM)}`, phone: '', lat: eLat, lon: eLon, distM, badges });
-                });
-                break;
-              }
+                  pushUnique({ name, address: addr, phone: '', lat: eLat, lon: eLon, distM, badges });
+                } else if (tags.railway === 'station' && rawName) {
+                  pushUnique({ name: rawName, address: addr, phone: '', lat: eLat, lon: eLon, distM, badges: ['지하철역 화장실'] });
+                } else if ((tags.amenity === 'community_centre' || tags.amenity === 'townhall' || tags.amenity === 'library') && rawName) {
+                  if (!isExcludedOffice(rawName)) {
+                    pushUnique({ name: rawName, address: addr, phone: '', lat: eLat, lon: eLon, distM, badges: ['공공기관 화장실 (평일 ~18시)'] });
+                  }
+                } else if (tags.amenity === 'bank' && rawName && rules.bankOpen) {
+                  if (!isExcludedBank(rawName)) {
+                    pushUnique({ name: rawName, address: addr, phone: '', lat: eLat, lon: eLon, distM, badges: ['은행 화장실 (평일 ~16시)'] });
+                  }
+                } else if (tags.amenity === 'hospital' && rawName) {
+                  const kind = classifyHospital(rawName, '', 'hospital');
+                  if (kind === 'major') {
+                    pushUnique({ name: rawName, address: addr, phone: tags.phone || '', lat: eLat, lon: eLon, distM, badges: ['종합병원 화장실 (로비·응급실)'] });
+                  } else if (kind === 'medium' && rules.midHospOpen) {
+                    pushUnique({ name: rawName, address: addr, phone: tags.phone || '', lat: eLat, lon: eLon, distM, badges: ['큰 병원 화장실 (진료시간)'] });
+                  }
+                }
+              });
+              break;
             } catch {}
           }
         }
 
-        toilets.sort((a, b) => a.distM - b.distM);
-        facilities.sort((a, b) => a.distM - b.distM);
+        results.sort((a, b) => a.distM - b.distM);
+        if (results.length > 0) return results.slice(0, 8);
 
-        if (toilets.length >= 3) return toilets.slice(0, 7);
-        const merged = [...toilets, ...facilities.slice(0, Math.max(3, 6 - toilets.length))];
-        if (merged.length > 0) return merged.slice(0, 7);
+        // 3) Final strictly-bounded Nominatim fallback respecting time rules
+        const queries = [['화장실', '공중화장실']];
+        if (rules.subwayOpen) queries.push(['지하철역', '지하철역 화장실']);
+        if (rules.officeOpen) queries.push(['주민센터', '공공기관 화장실 (평일 ~18시)']);
+        if (rules.bankOpen)   queries.push(['은행', '은행 화장실 (평일 ~16시)']);
+        queries.push(['종합병원', '종합병원 화장실 (로비·응급실)']);
 
-        // Final strictly-bounded Nominatim fallback (restroom + nearby community center/subway)
-        const [nomT, nomC, nomS] = await Promise.all([
-          boundedLocalNominatim('화장실', 0.03),
-          boundedLocalNominatim('주민센터', 0.03),
-          boundedLocalNominatim('지하철역', 0.03)
-        ]);
-        const fb = [
-          ...nomT.filter(p => !isClosed(p.name)).map(p => ({ ...p, badges: ['공중화장실'] })),
-          ...nomC.map(p => ({ ...p, badges: ['화장실 이용 가능 공공시설'] })),
-          ...nomS.map(p => ({ ...p, badges: ['화장실 이용 가능 공공시설'] }))
-        ];
-        return fb.sort((a, b) => a.distM - b.distM).slice(0, 6);
+        const batches = await Promise.all(queries.map(([kw]) => boundedLocalNominatim(kw, 0.03)));
+        batches.forEach((items, i) => {
+          const badge = queries[i][1];
+          items.forEach(p => {
+            if (badge.includes('은행') && isExcludedBank(p.name)) return;
+            if (badge.includes('공공기관') && isExcludedOffice(p.name)) return;
+            pushUnique({ ...p, badges: [badge] });
+          });
+        });
+        return results.sort((a, b) => a.distM - b.distM).slice(0, 8);
       }
 
       async function overpassCategorySearch(osmFilter, radius = 1500) {
@@ -1465,8 +1583,17 @@
         MapCtrl.setSearchMarkers(places, (p) => openPlaceRouteSheet(p));
 
         openSheet(title, (body) => {
+          if (isRestroom && state.lastRestroomRuleText) {
+            const info = document.createElement('div');
+            info.className = 'rounded-xl bg-teal-50 border border-teal-200 px-3 py-2 text-teal-900 font-bold text-xs leading-relaxed';
+            info.textContent = state.lastRestroomRuleText;
+            body.appendChild(info);
+          }
           if (!places.length) {
-            body.innerHTML = `<p class="t-sm font-bold text-slate-500 text-center py-6 m-0">주변에서 찾지 못했습니다. 위 검색창에 다른 이름으로 검색해 보세요.</p>`;
+            const empty = document.createElement('p');
+            empty.className = 't-sm font-bold text-slate-500 text-center py-6 m-0';
+            empty.textContent = '주변에서 찾지 못했습니다. 위 검색창에 다른 이름으로 검색해 보세요.';
+            body.appendChild(empty);
             return;
           }
           places.forEach((p, i) => {
